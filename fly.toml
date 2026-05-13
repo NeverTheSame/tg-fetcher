@@ -1,0 +1,23 @@
+# fly.io config for tg-fetcher.
+# `app` is set during `flyctl launch` (or replace below with your unique app name).
+
+# app = "tg-fetcher"  # uncomment + set after `flyctl apps create`
+primary_region = "iad"
+
+[build]
+
+[env]
+  PYTHONUNBUFFERED = "1"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
+  cpus = 1
+  cpu_kind = "shared"
+
+# Worker process: long-poll Telegram, no inbound HTTP needed.
+[deploy]
+  strategy = "immediate"
+
+[experimental]
+  auto_rollback = true

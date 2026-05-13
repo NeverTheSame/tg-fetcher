@@ -1,0 +1,6 @@
+python-telegram-bot==22.7
+PyGithub==2.9.1
+openai==2.36.0
+trafilatura==2.0.0
+httpx==0.28.1
+python-slugify==8.0.4
