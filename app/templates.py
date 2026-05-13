@@ -65,6 +65,30 @@ def build_user_prompt(url: str, title: str | None, content: str | None) -> str:
     )
 
 
+def build_preview_text(
+    *,
+    url: str,
+    title: str | None,
+    name: str,
+    monetization_md: str,
+    max_brief_chars: int = 2500,
+) -> str:
+    """Telegram-safe HTML preview of a draft, ~under 4096 chars total."""
+    safe_title = (title or "(no title)").strip().replace("<", "&lt;").replace(">", "&gt;")
+    safe_url = url.replace("<", "&lt;").replace(">", "&gt;")
+    brief = monetization_md.strip()
+    if len(brief) > max_brief_chars:
+        brief = brief[:max_brief_chars].rstrip() + "\n\n... [truncated, full text will be committed]"
+    safe_brief = brief.replace("<", "&lt;").replace(">", "&gt;")
+    return (
+        f"<b>Preview</b>\n"
+        f"<b>Name:</b> <code>{name}</code>\n"
+        f"<b>Title:</b> {safe_title}\n"
+        f"<b>URL:</b> {safe_url}\n\n"
+        f"<pre>{safe_brief}</pre>"
+    )
+
+
 def build_readme(
     *,
     title: str,

@@ -5,14 +5,23 @@ scraped page context plus an LLM-generated monetization brainstorm.
 
 ## How it works
 
-1. You forward / paste a link into the bot in Telegram.
-2. Bot extracts the URL(s), fetches the page, pulls title + main content (`trafilatura`).
-3. Bot calls OpenRouter (default model `openai/gpt-4o-mini`) for a monetization analysis.
-4. Bot creates a **private** repo on your GitHub account, named after the page title slug.
-5. Repo is committed with `README.md` (link + summary) and `MONETIZATION.md` (analysis).
-6. Bot replies in Telegram with the repo URL.
+1. You send a URL in Telegram.
+2. Bot fetches the page, drafts a monetization brief, and replies with a **preview**
+   plus inline buttons: `Create | Edit name | Regen brief | Cancel`. Nothing is
+   committed to GitHub until you press Create.
+3. On Create the bot opens a **private** repo on your GitHub account named after the
+   page title (kebab-case). README + MONETIZATION.md get committed in two commits.
 
 Single-user: only the Telegram user ID set in `ALLOWED_TG_USER_ID` is accepted.
+
+## Commands
+
+- `/help` — usage
+- `/list` — 10 most recently pushed private repos
+- `/delete <name>` — delete a private repo (requires `delete_repo` scope on token; with confirm button)
+- `/rename <old> <new>` — rename a repo
+- `/regen <name>` — re-fetch the repo's source URL and rewrite `MONETIZATION.md`
+- `/cancel` — clear any pending action (e.g. waiting for a new draft name)
 
 ## Stack
 

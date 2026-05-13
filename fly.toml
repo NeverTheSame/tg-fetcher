@@ -1,7 +1,7 @@
 # fly.io config for tg-fetcher.
 # `app` is set during `flyctl launch` (or replace below with your unique app name).
 
-# app = "tg-fetcher"  # uncomment + set after `flyctl apps create`
+app = "tg-fetcher"
 primary_region = "iad"
 
 [build]
