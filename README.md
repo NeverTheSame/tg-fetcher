@@ -1,27 +1,30 @@
 # tg-fetcher
 
-Personal Telegram bot that turns each shared link into a private GitHub repo containing
-scraped page context plus an LLM-generated monetization brainstorm.
+Personal Telegram bot that captures every shared link into a Neon Postgres database
+with LLM-extracted, normalized metadata. Includes a small web UI on the same fly.io
+app for browsing and searching saved entries.
 
 ## How it works
 
-1. You send a URL in Telegram.
-2. Bot fetches the page, drafts a monetization brief, and replies with a **preview**
-   plus inline buttons: `Create | Edit name | Regen brief | Cancel`. Nothing is
-   committed to GitHub until you press Create.
-3. On Create the bot opens a **private** repo on your GitHub account named after the
-   page title (kebab-case). README + MONETIZATION.md get committed in two commits.
+1. You send a URL in Telegram (GitHub, Instagram, YouTube, articles - anything).
+2. Bot detects source platform, fetches the page, runs an LLM to produce structured
+   fields (`title`, `author`, `description`, `tags`, `language`, `extra` JSON), and
+   replies with a **preview** plus inline buttons: `Save | Re-parse | Edit description | Cancel`.
+   Nothing is written to the DB until you press Save.
+3. If the URL was already saved, the bot refuses and points you at the existing entry.
+4. On Save the row is inserted into the Neon `links` table.
+5. Browse everything via the web UI at `https://<your-fly-app>.fly.dev/` (HTTP basic auth).
 
 Single-user: only the Telegram user ID set in `ALLOWED_TG_USER_ID` is accepted.
 
 ## Commands
 
-- `/help` — usage
-- `/list` — 10 most recently pushed private repos
-- `/delete <name>` — delete a private repo (requires `delete_repo` scope on token; with confirm button)
-- `/rename <old> <new>` — rename a repo
-- `/regen <name>` — re-fetch the repo's source URL and rewrite `MONETIZATION.md`
-- `/cancel` — clear any pending action (e.g. waiting for a new draft name)
+- `/help` - usage
+- `/list [n]` - recent saved entries (default 10, max 50)
+- `/show <id>` - full details for one entry
+- `/find <query>` - search title / description / author / domain / tags
+- `/delete <id>` - delete an entry (with confirm)
+- `/cancel` - clear pending action
 
 ## Stack
 
@@ -39,8 +42,10 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env  # fill in the values
-python -m app.bot
+python -m app.main
 ```
+
+Then open http://localhost:8080/ for the web UI (basic auth with the values you set).
 
 ## Deploy
 
@@ -64,9 +69,10 @@ flyctl logs
 | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | `@BotFather` in Telegram |
 | `ALLOWED_TG_USER_ID` | `@userinfobot` in Telegram (your numeric user id) |
-| `GITHUB_TOKEN` | Classic PAT with `repo` scope at https://github.com/settings/tokens |
-| `GITHUB_USERNAME` | Your GitHub username (target account for new repos) |
+| `DATABASE_URL` | Neon pooled connection string from https://console.neon.tech/ |
 | `OPENROUTER_API_KEY` | https://openrouter.ai/keys |
 | `OPENROUTER_MODEL` | optional, default `openai/gpt-4o-mini` |
+| `WEB_UI_USER` | username for HTTP basic auth on the web UI |
+| `WEB_UI_PASSWORD` | password for HTTP basic auth on the web UI |
 
 Never commit any of these. Use `flyctl secrets set` (production) and `.env` (local, gitignored).

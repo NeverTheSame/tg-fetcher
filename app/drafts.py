@@ -1,8 +1,8 @@
-"""In-memory draft store for the confirm-before-create flow.
+"""In-memory draft store for the confirm-before-save flow.
 
 A draft holds everything we've already computed for a shared link
-(fetched page, derived name, generated brief) so the user can preview
-before we touch GitHub. Drafts live only in process memory; restarting
+(fetched page + LLM extraction) so the user can preview before we
+write to Postgres. Drafts live only in process memory; restarting
 the bot clears them and the user just resends the link.
 """
 
@@ -13,6 +13,7 @@ import uuid
 from dataclasses import dataclass, field
 
 from .link_processor import FetchedPage
+from .llm import Extraction
 
 
 DRAFT_TTL_SECONDS = 60 * 60  # 1 hour
@@ -23,8 +24,8 @@ class Draft:
     id: str
     url: str
     page: FetchedPage
-    name: str
-    monetization_md: str
+    source: str
+    extraction: Extraction
     created_at: float = field(default_factory=time.time)
 
 
@@ -37,8 +38,8 @@ class DraftStore:
         *,
         url: str,
         page: FetchedPage,
-        name: str,
-        monetization_md: str,
+        source: str,
+        extraction: Extraction,
     ) -> Draft:
         self._gc()
         draft_id = uuid.uuid4().hex[:10]
@@ -46,8 +47,8 @@ class DraftStore:
             id=draft_id,
             url=url,
             page=page,
-            name=name,
-            monetization_md=monetization_md,
+            source=source,
+            extraction=extraction,
         )
         self._drafts[draft_id] = draft
         return draft

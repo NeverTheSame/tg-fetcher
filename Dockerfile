@@ -20,4 +20,6 @@ RUN useradd --create-home --shell /usr/sbin/nologin botuser \
     && chown -R botuser:botuser /app
 USER botuser
 
-CMD ["python", "-m", "app.bot"]
+EXPOSE 8080
+
+CMD ["python", "-m", "app.main"]

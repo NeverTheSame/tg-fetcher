@@ -1,23 +1,18 @@
-"""Telegram bot entrypoint with confirm-before-create flow + slash commands.
-
-Flow on a shared link:
-    user sends URL  ->  bot fetches + builds brief  ->  preview message with
-    inline buttons [Create] [Edit name] [Regen] [Cancel]
-    -> bot acts on the chosen button.
+"""Telegram bot: shared link -> Neon Postgres entry, with confirm-before-save flow.
 
 Slash commands:
     /start, /help          welcome message
-    /list                  10 most recently pushed private repos
-    /delete <name>         deletes a private repo (with confirm button)
-    /rename <old> <new>    renames a repo
-    /regen <name>          re-fetches the repo's source URL and rewrites MONETIZATION.md
+    /list [n]              recently saved entries (default 10, max 50)
+    /show <id>             full details for one saved entry
+    /find <query>          search title/description/author/domain/tags
+    /delete <id>           delete an entry (with confirm)
+    /cancel                clear pending action
 """
 
 from __future__ import annotations
 
-import asyncio
+import html
 import logging
-from datetime import datetime, timezone
 
 from telegram import (
     InlineKeyboardButton,
@@ -35,37 +30,26 @@ from telegram.ext import (
     filters,
 )
 
-from .config import Config, ConfigError, load_config
+from .config import Config
+from .db import Database, LinkRow
 from .drafts import Draft, DraftStore
-from .github_client import GitHubClient, GitHubError
 from .link_processor import FetchedPage, extract_urls, fetch_page
-from .llm import LLMClient
-from .naming import derive_base_name
-from .templates import build_preview_text, build_readme
+from .llm import Extraction, LLMClient
+from .source_detect import detect_source, normalize_url
 
 log = logging.getLogger(__name__)
 
 HELP_TEXT = (
-    "<b>tg-fetcher</b> - share links, get private repos with monetization briefs.\n\n"
-    "<b>How it works</b>\n"
-    "Send a URL. I'll fetch it, draft a monetization brief, and show a preview. "
-    "You confirm before anything is committed to GitHub.\n\n"
+    "<b>tg-fetcher</b> - send links, save normalized data to your Neon DB.\n\n"
+    "Send a URL. I'll fetch it, extract structured fields with an LLM, and show a preview. "
+    "You confirm before anything is written to the database.\n\n"
     "<b>Commands</b>\n"
-    "/list - 10 most recently pushed private repos\n"
-    "/delete &lt;name&gt; - delete a private repo (with confirm)\n"
-    "/rename &lt;old&gt; &lt;new&gt; - rename a repo\n"
-    "/regen &lt;name&gt; - regenerate MONETIZATION.md from the repo's source URL\n"
-    "/cancel - clear any pending action (e.g. waiting for a new name)"
+    "/list [n] - recent saved entries (default 10, max 50)\n"
+    "/show &lt;id&gt; - full details for one entry\n"
+    "/find &lt;query&gt; - search title / description / author / domain / tags\n"
+    "/delete &lt;id&gt; - delete an entry (with confirm)\n"
+    "/cancel - clear pending action"
 )
-
-
-def _setup_logging() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("telegram").setLevel(logging.INFO)
 
 
 def _is_authorized(update: Update, allowed_id: int) -> bool:
@@ -77,26 +61,80 @@ def _draft_keyboard(draft_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("Create", callback_data=f"c:{draft_id}"),
-                InlineKeyboardButton("Edit name", callback_data=f"n:{draft_id}"),
+                InlineKeyboardButton("Save", callback_data=f"s:{draft_id}"),
+                InlineKeyboardButton("Re-parse", callback_data=f"r:{draft_id}"),
             ],
             [
-                InlineKeyboardButton("Regen brief", callback_data=f"r:{draft_id}"),
+                InlineKeyboardButton("Edit description", callback_data=f"e:{draft_id}"),
                 InlineKeyboardButton("Cancel", callback_data=f"x:{draft_id}"),
             ],
         ]
     )
 
 
-def _delete_keyboard(name: str) -> InlineKeyboardMarkup:
+def _delete_keyboard(link_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("Confirm delete", callback_data=f"D:{name}"),
-                InlineKeyboardButton("Cancel", callback_data=f"X:{name}"),
+                InlineKeyboardButton("Confirm delete", callback_data=f"D:{link_id}"),
+                InlineKeyboardButton("Cancel", callback_data=f"X:{link_id}"),
             ]
         ]
     )
+
+
+def _format_preview(draft: Draft) -> str:
+    e = draft.extraction
+    page = draft.page
+    title = e.title or page.title or "(no title)"
+    desc = e.description or "(no description)"
+    tags = ", ".join(e.tags) if e.tags else "(none)"
+    extra_keys = ", ".join(sorted(e.extra.keys())) if e.extra else "(none)"
+    return (
+        "<b>Preview</b>\n"
+        f"<b>URL:</b> {html.escape(draft.url)}\n"
+        f"<b>Source:</b> <code>{html.escape(draft.source)}</code>"
+        f"  <b>Domain:</b> <code>{html.escape(page.domain or '')}</code>\n"
+        f"<b>Title:</b> {html.escape(title)}\n"
+        f"<b>Author:</b> {html.escape(e.author or '(unknown)')}\n"
+        f"<b>Language:</b> <code>{html.escape(e.language or '?')}</code>\n"
+        f"<b>Tags:</b> {html.escape(tags)}\n"
+        f"<b>Extra fields:</b> <code>{html.escape(extra_keys)}</code>\n\n"
+        f"<b>Description:</b>\n{html.escape(desc)}"
+    )
+
+
+def _format_row_short(r: LinkRow) -> str:
+    title = r.title or r.url
+    src = f"<code>{html.escape(r.source or 'web')}</code>"
+    when = r.created_at.strftime("%Y-%m-%d %H:%M") if r.created_at else ""
+    return f"<b>#{r.id}</b> {src} {html.escape(title)}  <i>{when}</i>"
+
+
+def _format_row_full(r: LinkRow) -> str:
+    parts = [
+        f"<b>#{r.id}</b>",
+        f"<b>URL:</b> {html.escape(r.url)}",
+    ]
+    if r.final_url and r.final_url != r.url:
+        parts.append(f"<b>Final URL:</b> {html.escape(r.final_url)}")
+    parts.extend(
+        [
+            f"<b>Source:</b> <code>{html.escape(r.source or '')}</code>"
+            f"  <b>Domain:</b> <code>{html.escape(r.domain or '')}</code>",
+            f"<b>Title:</b> {html.escape(r.title or '(none)')}",
+            f"<b>Author:</b> {html.escape(r.author or '(unknown)')}",
+            f"<b>Language:</b> <code>{html.escape(r.language or '?')}</code>",
+            f"<b>Tags:</b> {html.escape(', '.join(r.tags) or '(none)')}",
+            f"<b>Captured:</b> {r.created_at.strftime('%Y-%m-%d %H:%M UTC') if r.created_at else ''}",
+        ]
+    )
+    if r.description:
+        parts.append(f"\n<b>Description:</b>\n{html.escape(r.description)}")
+    if r.extra:
+        extra_str = ", ".join(f"{k}={v}" for k, v in r.extra.items())
+        parts.append(f"\n<b>Extra:</b> <code>{html.escape(extra_str[:500])}</code>")
+    return "\n".join(parts)
 
 
 async def _start_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -110,7 +148,7 @@ async def _cancel_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
     cfg: Config = ctx.application.bot_data["cfg"]
     if not _is_authorized(update, cfg.allowed_tg_user_id):
         return
-    ctx.chat_data.pop("awaiting_rename_for", None)
+    ctx.chat_data.pop("awaiting_desc_for", None)
     await update.effective_message.reply_text("Cleared pending action.")
 
 
@@ -118,109 +156,92 @@ async def _list_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     cfg: Config = ctx.application.bot_data["cfg"]
     if not _is_authorized(update, cfg.allowed_tg_user_id):
         return
-    gh: GitHubClient = ctx.application.bot_data["gh"]
+    db: Database = ctx.application.bot_data["db"]
     msg = update.effective_message
 
+    limit = 10
+    if ctx.args:
+        try:
+            limit = max(1, min(50, int(ctx.args[0])))
+        except ValueError:
+            await msg.reply_text("Usage: /list [n] (1..50)")
+            return
+
+    rows = await db.list_recent(limit=limit)
+    if not rows:
+        await msg.reply_text("No saved entries yet.")
+        return
+    body = "\n".join(_format_row_short(r) for r in rows)
+    await msg.reply_html(
+        f"<b>Last {len(rows)} entries</b>\n{body}\n\n"
+        f"Use /show &lt;id&gt; for details.",
+        disable_web_page_preview=True,
+    )
+
+
+async def _show_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    cfg: Config = ctx.application.bot_data["cfg"]
+    if not _is_authorized(update, cfg.allowed_tg_user_id):
+        return
+    db: Database = ctx.application.bot_data["db"]
+    msg = update.effective_message
+    if not ctx.args:
+        await msg.reply_text("Usage: /show <id>")
+        return
     try:
-        repos = await gh.list_recent(limit=10)
-    except GitHubError as exc:
-        await msg.reply_text(f"List failed: {exc}")
+        link_id = int(ctx.args[0])
+    except ValueError:
+        await msg.reply_text("ID must be an integer.")
         return
-
-    if not repos:
-        await msg.reply_text("No private repos found.")
+    row = await db.get(link_id)
+    if not row:
+        await msg.reply_text(f"No entry #{link_id}.")
         return
+    await msg.reply_html(_format_row_full(row), disable_web_page_preview=True)
 
-    lines = ["<b>Recent private repos</b>"]
-    for r in repos:
-        desc = (r.description or "").strip()
-        desc = (desc[:80] + "...") if len(desc) > 80 else desc
-        lines.append(
-            f"- <a href=\"{r.html_url}\">{r.name}</a>"
-            f"  <i>{r.pushed_at}</i>"
-            + (f"\n  {desc}" if desc else "")
-        )
-    await msg.reply_html("\n".join(lines), disable_web_page_preview=True)
+
+async def _find_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    cfg: Config = ctx.application.bot_data["cfg"]
+    if not _is_authorized(update, cfg.allowed_tg_user_id):
+        return
+    db: Database = ctx.application.bot_data["db"]
+    msg = update.effective_message
+    if not ctx.args:
+        await msg.reply_text("Usage: /find <query>")
+        return
+    query = " ".join(ctx.args).strip()
+    rows = await db.search(query, limit=20)
+    if not rows:
+        await msg.reply_text(f"No matches for: {query}")
+        return
+    body = "\n".join(_format_row_short(r) for r in rows)
+    await msg.reply_html(
+        f"<b>{len(rows)} match(es) for:</b> <code>{html.escape(query)}</code>\n{body}",
+        disable_web_page_preview=True,
+    )
 
 
 async def _delete_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     cfg: Config = ctx.application.bot_data["cfg"]
     if not _is_authorized(update, cfg.allowed_tg_user_id):
         return
+    db: Database = ctx.application.bot_data["db"]
     msg = update.effective_message
     if not ctx.args:
-        await msg.reply_text("Usage: /delete <repo-name>")
+        await msg.reply_text("Usage: /delete <id>")
         return
-    name = ctx.args[0].strip()
-    await msg.reply_html(
-        f"Delete <code>{name}</code>? This is irreversible.",
-        reply_markup=_delete_keyboard(name),
-    )
-
-
-async def _rename_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    cfg: Config = ctx.application.bot_data["cfg"]
-    if not _is_authorized(update, cfg.allowed_tg_user_id):
-        return
-    gh: GitHubClient = ctx.application.bot_data["gh"]
-    msg = update.effective_message
-    if len(ctx.args) != 2:
-        await msg.reply_text("Usage: /rename <old-name> <new-name>")
-        return
-    old, new = ctx.args
     try:
-        url = await gh.rename_repo(old, new)
-    except GitHubError as exc:
-        await msg.reply_text(f"Rename failed: {exc}")
+        link_id = int(ctx.args[0])
+    except ValueError:
+        await msg.reply_text("ID must be an integer.")
+        return
+    row = await db.get(link_id)
+    if not row:
+        await msg.reply_text(f"No entry #{link_id}.")
         return
     await msg.reply_html(
-        f"Renamed to <a href=\"{url}\">{new}</a>",
-        disable_web_page_preview=True,
-    )
-
-
-async def _regen_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    cfg: Config = ctx.application.bot_data["cfg"]
-    if not _is_authorized(update, cfg.allowed_tg_user_id):
-        return
-    gh: GitHubClient = ctx.application.bot_data["gh"]
-    llm: LLMClient = ctx.application.bot_data["llm"]
-    msg = update.effective_message
-    if not ctx.args:
-        await msg.reply_text("Usage: /regen <repo-name>")
-        return
-
-    name = ctx.args[0].strip()
-    status = await msg.reply_text(f"Regenerating MONETIZATION.md for {name} ...")
-
-    try:
-        source_url = await gh.get_source_url(name)
-    except GitHubError as exc:
-        await status.edit_text(f"Could not read repo README: {exc}")
-        return
-    if not source_url:
-        await status.edit_text(
-            f"No 'Source URL' found in README of {name}. "
-            "Was it created by tg-fetcher?"
-        )
-        return
-
-    page = await fetch_page(source_url)
-    monetization_md = await llm.monetization_brief(
-        url=page.final_url or source_url,
-        title=page.title,
-        content=page.content,
-    )
-
-    try:
-        url = await gh.update_monetization(name, monetization_md)
-    except GitHubError as exc:
-        await status.edit_text(f"Update failed: {exc}")
-        return
-
-    await status.edit_text(
-        f"Regenerated <a href=\"{url}\">{name}</a>",
-        parse_mode=ParseMode.HTML,
+        f"Delete <b>#{row.id}</b> {html.escape(row.title or row.url)}?",
+        reply_markup=_delete_keyboard(row.id),
         disable_web_page_preview=True,
     )
 
@@ -238,68 +259,84 @@ async def _text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if message is None:
         return
 
-    pending_draft_id = ctx.chat_data.get("awaiting_rename_for")
-    if pending_draft_id:
-        await _apply_pending_rename(update, ctx, pending_draft_id)
+    pending = ctx.chat_data.get("awaiting_desc_for")
+    if pending:
+        await _apply_description_edit(update, ctx, pending)
         return
 
     text = message.text or message.caption or ""
     urls = extract_urls(text)
     if not urls:
-        await message.reply_text(
-            "No URL found. Send a link, or use a command (try /help)."
-        )
+        await message.reply_text("No URL found. Send a link, or try /help.")
         return
 
-    for url in urls:
+    for raw_url in urls:
+        url = normalize_url(raw_url)
         try:
-            await _build_draft_preview(update, ctx, url)
+            await _build_draft(update, ctx, url)
         except Exception:  # noqa: BLE001
-            log.exception("Draft pipeline crashed for url=%s", url)
+            log.exception("Pipeline failed for url=%s", url)
             try:
-                await message.reply_text(f"Failed to build preview for {url}. Check logs.")
+                await message.reply_text(f"Failed to process {url}. Check logs.")
             except Exception:  # noqa: BLE001
                 pass
 
 
-async def _apply_pending_rename(
+async def _apply_description_edit(
     update: Update, ctx: ContextTypes.DEFAULT_TYPE, draft_id: str
 ) -> None:
     drafts: DraftStore = ctx.application.bot_data["drafts"]
     msg = update.effective_message
-    new_name = (msg.text or "").strip()
-    ctx.chat_data.pop("awaiting_rename_for", None)
+    new_desc = (msg.text or "").strip()
+    ctx.chat_data.pop("awaiting_desc_for", None)
 
     draft = drafts.get(draft_id)
     if not draft:
         await msg.reply_text("That draft expired. Send the link again.")
         return
-
-    new_name = _sanitize_name(new_name)
-    if not new_name:
-        await msg.reply_text("Invalid name. Draft kept; send another name or /cancel.")
-        ctx.chat_data["awaiting_rename_for"] = draft_id
+    if not new_desc:
+        await msg.reply_text("Empty description. Draft kept as is. Send another to edit.")
+        ctx.chat_data["awaiting_desc_for"] = draft_id
         return
 
-    drafts.update(draft_id, name=new_name)
+    new_extraction = _replace_extraction(draft.extraction, description=new_desc)
+    drafts.update(draft_id, extraction=new_extraction)
+    draft = drafts.get(draft_id)
     await msg.reply_html(
-        build_preview_text(
-            url=draft.url,
-            title=draft.page.title,
-            name=new_name,
-            monetization_md=draft.monetization_md,
-        ),
-        reply_markup=_draft_keyboard(draft_id),
+        _format_preview(draft),
+        reply_markup=_draft_keyboard(draft.id),
         disable_web_page_preview=True,
     )
 
 
-async def _build_draft_preview(
-    update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str
-) -> None:
+def _replace_extraction(e: Extraction, **changes) -> Extraction:
+    return Extraction(
+        title=changes.get("title", e.title),
+        author=changes.get("author", e.author),
+        description=changes.get("description", e.description),
+        tags=changes.get("tags", e.tags),
+        language=changes.get("language", e.language),
+        extra=changes.get("extra", e.extra),
+    )
+
+
+async def _build_draft(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str) -> None:
+    db: Database = ctx.application.bot_data["db"]
     llm: LLMClient = ctx.application.bot_data["llm"]
     drafts: DraftStore = ctx.application.bot_data["drafts"]
     message = update.effective_message
+
+    existing = await db.get_by_url(url)
+    if existing:
+        when = existing.created_at.strftime("%Y-%m-%d %H:%M UTC") if existing.created_at else "?"
+        await message.reply_html(
+            f"<b>Already saved.</b> <b>#{existing.id}</b> on {when}\n"
+            f"Title: {html.escape(existing.title or '(none)')}\n"
+            f"Use <code>/show {existing.id}</code> for details "
+            f"or <code>/delete {existing.id}</code> to remove.",
+            disable_web_page_preview=True,
+        )
+        return
 
     status = await message.reply_text(f"Working on {url} ...")
 
@@ -307,25 +344,18 @@ async def _build_draft_preview(
     if page.error:
         log.warning("Fetch error for %s: %s", url, page.error)
 
-    base_name = derive_base_name(page.title, page.final_url or url)
-    monetization_md = await llm.monetization_brief(
-        url=page.final_url or url, title=page.title, content=page.content
+    source = detect_source(page.final_url or url)
+    extraction = await llm.extract(
+        url=page.final_url or url,
+        source=source,
+        title=page.title,
+        content=page.content,
     )
 
-    draft = drafts.add(
-        url=url,
-        page=page,
-        name=base_name,
-        monetization_md=monetization_md,
-    )
+    draft = drafts.add(url=url, page=page, source=source, extraction=extraction)
 
     await status.edit_text(
-        build_preview_text(
-            url=url,
-            title=page.title,
-            name=base_name,
-            monetization_md=monetization_md,
-        ),
+        _format_preview(draft),
         parse_mode=ParseMode.HTML,
         reply_markup=_draft_keyboard(draft.id),
         disable_web_page_preview=True,
@@ -337,16 +367,15 @@ async def _callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> N
     query = update.callback_query
     if query is None:
         return
-
     if not _is_authorized(update, cfg.allowed_tg_user_id):
-        await query.answer("Not authorized.", show_alert=False)
+        await query.answer("Not authorized.")
         return
 
     data = query.data or ""
     action, _, payload = data.partition(":")
     await query.answer()
 
-    if action in {"c", "n", "r", "x"}:
+    if action in {"s", "r", "e", "x"}:
         await _draft_action(update, ctx, action, payload)
     elif action == "D":
         await _confirm_delete(update, ctx, payload)
@@ -366,131 +395,104 @@ async def _draft_action(
         await query.edit_message_text("Draft expired. Send the link again.")
         return
 
-    if action == "c":
-        await _create_from_draft(update, ctx, draft)
-    elif action == "n":
-        ctx.chat_data["awaiting_rename_for"] = draft_id
+    if action == "s":
+        await _save_draft(update, ctx, draft)
+    elif action == "r":
+        await _reparse_draft(update, ctx, draft)
+    elif action == "e":
+        ctx.chat_data["awaiting_desc_for"] = draft_id
+        current = draft.extraction.description or "(none)"
         await query.edit_message_text(
-            f"Send the new repo name (current: <code>{draft.name}</code>) "
-            "or /cancel.",
+            "Send the new description (or /cancel).\n\n"
+            f"<b>Current:</b>\n{html.escape(current)}",
             parse_mode=ParseMode.HTML,
         )
-    elif action == "r":
-        await _regen_draft(update, ctx, draft)
     elif action == "x":
         drafts.discard(draft_id)
         await query.edit_message_text("Draft cancelled.")
 
 
-async def _create_from_draft(
+async def _save_draft(
     update: Update, ctx: ContextTypes.DEFAULT_TYPE, draft: Draft
 ) -> None:
     query = update.callback_query
-    gh: GitHubClient = ctx.application.bot_data["gh"]
+    db: Database = ctx.application.bot_data["db"]
     drafts: DraftStore = ctx.application.bot_data["drafts"]
 
-    await query.edit_message_text(
-        f"Creating <code>{draft.name}</code> on GitHub ...",
-        parse_mode=ParseMode.HTML,
-    )
-
-    readme_md = build_readme(
-        title=draft.page.title or draft.url,
-        url=draft.url,
-        final_url=draft.page.final_url,
-        domain=draft.page.domain,
-        captured_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        summary=_summary_block(draft.page),
-    )
-    description = (draft.page.title or draft.page.domain or "Shared link")[:200]
-
-    try:
-        result = await gh.create_repo_with_files(
-            base_name=draft.name,
-            readme_md=readme_md,
-            monetization_md=draft.monetization_md,
-            description=description,
+    existing = await db.get_by_url(draft.url)
+    if existing:
+        await query.edit_message_text(
+            f"Already saved (#{existing.id}). Aborting save."
         )
-    except GitHubError as exc:
-        log.exception("GitHub creation failed")
-        await query.edit_message_text(f"GitHub error: {exc}")
+        drafts.discard(draft.id)
         return
 
+    await query.edit_message_text("Saving to Neon ...")
+    e = draft.extraction
+    page = draft.page
+    row = await db.insert(
+        url=draft.url,
+        final_url=page.final_url,
+        domain=page.domain,
+        source=draft.source,
+        title=e.title or page.title,
+        author=e.author,
+        description=e.description,
+        tags=e.tags,
+        language=e.language,
+        content=page.content,
+        extra=e.extra,
+    )
     drafts.discard(draft.id)
     await query.edit_message_text(
-        f"Created <a href=\"{result.repo_url}\">{result.repo_name}</a> for {draft.url}",
+        f"Saved <b>#{row.id}</b> {html.escape(row.title or row.url)}\n"
+        f"Use /show {row.id} for details.",
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
     )
 
 
-async def _regen_draft(
+async def _reparse_draft(
     update: Update, ctx: ContextTypes.DEFAULT_TYPE, draft: Draft
 ) -> None:
     query = update.callback_query
     llm: LLMClient = ctx.application.bot_data["llm"]
     drafts: DraftStore = ctx.application.bot_data["drafts"]
+    await query.edit_message_text("Re-running LLM extraction ...")
 
-    await query.edit_message_text("Regenerating brief ...")
-    monetization_md = await llm.monetization_brief(
+    extraction = await llm.extract(
         url=draft.page.final_url or draft.url,
+        source=draft.source,
         title=draft.page.title,
         content=draft.page.content,
     )
-    drafts.update(draft.id, monetization_md=monetization_md)
-
+    drafts.update(draft.id, extraction=extraction)
+    refreshed = drafts.get(draft.id)
     await query.edit_message_text(
-        build_preview_text(
-            url=draft.url,
-            title=draft.page.title,
-            name=draft.name,
-            monetization_md=monetization_md,
-        ),
+        _format_preview(refreshed),
         parse_mode=ParseMode.HTML,
-        reply_markup=_draft_keyboard(draft.id),
+        reply_markup=_draft_keyboard(refreshed.id),
         disable_web_page_preview=True,
     )
 
 
 async def _confirm_delete(
-    update: Update, ctx: ContextTypes.DEFAULT_TYPE, name: str
+    update: Update, ctx: ContextTypes.DEFAULT_TYPE, link_id_str: str
 ) -> None:
     query = update.callback_query
-    gh: GitHubClient = ctx.application.bot_data["gh"]
-    await query.edit_message_text(f"Deleting {name} ...")
+    db: Database = ctx.application.bot_data["db"]
     try:
-        await gh.delete_repo(name)
-    except GitHubError as exc:
-        await query.edit_message_text(f"Delete failed: {exc}")
+        link_id = int(link_id_str)
+    except ValueError:
+        await query.edit_message_text("Bad id.")
         return
-    await query.edit_message_text(f"Deleted {name}.")
+    ok = await db.delete(link_id)
+    await query.edit_message_text(
+        f"Deleted #{link_id}." if ok else f"#{link_id} not found."
+    )
 
 
-def _summary_block(page: FetchedPage) -> str:
-    if page.error:
-        return f"_Could not fetch page content: `{page.error}`._"
-    if not page.content:
-        return "_No readable content extracted._"
-    snippet = page.content.strip().splitlines()
-    head = "\n".join(snippet[:30])
-    if len(page.content) > len(head):
-        head += "\n\n..."
-    return head
-
-
-def _sanitize_name(name: str) -> str:
-    name = name.strip()
-    allowed = []
-    for ch in name:
-        if ch.isalnum() or ch in "-_.":
-            allowed.append(ch)
-        elif ch == " ":
-            allowed.append("-")
-    cleaned = "".join(allowed).strip("-")
-    return cleaned[:90]
-
-
-def build_application(cfg: Config) -> Application:
+def build_application(cfg: Config, *, db: Database, llm: LLMClient) -> Application:
     app: Application = (
         ApplicationBuilder()
         .token(cfg.telegram_bot_token)
@@ -498,16 +500,16 @@ def build_application(cfg: Config) -> Application:
         .build()
     )
     app.bot_data["cfg"] = cfg
-    app.bot_data["llm"] = LLMClient(cfg)
-    app.bot_data["gh"] = GitHubClient(cfg)
+    app.bot_data["db"] = db
+    app.bot_data["llm"] = llm
     app.bot_data["drafts"] = DraftStore()
 
     app.add_handler(CommandHandler(["start", "help"], _start_handler))
     app.add_handler(CommandHandler("cancel", _cancel_command))
     app.add_handler(CommandHandler("list", _list_command))
+    app.add_handler(CommandHandler("show", _show_command))
+    app.add_handler(CommandHandler("find", _find_command))
     app.add_handler(CommandHandler("delete", _delete_command))
-    app.add_handler(CommandHandler("rename", _rename_command))
-    app.add_handler(CommandHandler("regen", _regen_command))
     app.add_handler(CallbackQueryHandler(_callback_handler))
     app.add_handler(
         MessageHandler(
@@ -516,25 +518,3 @@ def build_application(cfg: Config) -> Application:
         )
     )
     return app
-
-
-def main() -> None:
-    _setup_logging()
-    try:
-        cfg = load_config()
-    except ConfigError as exc:
-        log.error("Config error: %s", exc)
-        raise SystemExit(2)
-
-    app = build_application(cfg)
-    log.info(
-        "Bot starting; allowed_tg_user_id=%s, gh_user=%s, model=%s",
-        cfg.allowed_tg_user_id,
-        cfg.github_username,
-        cfg.openrouter_model,
-    )
-    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
-
-
-if __name__ == "__main__":
-    main()

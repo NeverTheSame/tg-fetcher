@@ -33,10 +33,12 @@ def _require_int(name: str) -> int:
 class Config:
     telegram_bot_token: str
     allowed_tg_user_id: int
-    github_token: str
-    github_username: str
+    database_url: str
     openrouter_api_key: str
     openrouter_model: str
+    web_ui_user: str
+    web_ui_password: str
+    web_port: int = 8080
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
 
 
@@ -44,9 +46,11 @@ def load_config() -> Config:
     return Config(
         telegram_bot_token=_require("TELEGRAM_BOT_TOKEN"),
         allowed_tg_user_id=_require_int("ALLOWED_TG_USER_ID"),
-        github_token=_require("GITHUB_TOKEN"),
-        github_username=_require("GITHUB_USERNAME"),
+        database_url=_require("DATABASE_URL"),
         openrouter_api_key=_require("OPENROUTER_API_KEY"),
         openrouter_model=os.environ.get("OPENROUTER_MODEL", "openai/gpt-4o-mini").strip()
         or "openai/gpt-4o-mini",
+        web_ui_user=_require("WEB_UI_USER"),
+        web_ui_password=_require("WEB_UI_PASSWORD"),
+        web_port=int(os.environ.get("PORT", "8080")),
     )
