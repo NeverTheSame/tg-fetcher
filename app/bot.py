@@ -430,18 +430,22 @@ async def _save_draft(
     await query.edit_message_text("Saving to Neon ...")
     e = draft.extraction
     page = draft.page
+    # Page-level extra (e.g. parsed Instagram fields) is ground truth and
+    # overrides any same-keyed values the LLM produced.
+    merged_extra = {**(e.extra or {}), **(page.extra or {})}
+    author = e.author or (page.extra or {}).get("owner")
     row = await db.insert(
         url=draft.url,
         final_url=page.final_url,
         domain=page.domain,
         source=draft.source,
         title=e.title or page.title,
-        author=e.author,
+        author=author,
         description=e.description,
         tags=e.tags,
         language=e.language,
         content=page.content,
-        extra=e.extra,
+        extra=merged_extra,
     )
     drafts.discard(draft.id)
     await query.edit_message_text(

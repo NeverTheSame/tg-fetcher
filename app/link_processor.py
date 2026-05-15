@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 import trafilatura
+
+from .instagram import fetch_instagram_post, is_instagram_post_url
 
 
 URL_REGEX = re.compile(
@@ -31,6 +34,7 @@ class FetchedPage:
     title: str | None
     content: str | None
     error: str | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
 
     @property
     def domain(self) -> str:
@@ -57,6 +61,20 @@ async def fetch_page(url: str, timeout: float = 20.0) -> FetchedPage:
     Network and parsing errors are captured on the FetchedPage so the caller can
     still proceed with a degraded pipeline (repo gets created with a stub README).
     """
+    if is_instagram_post_url(url):
+        ig = await fetch_instagram_post(url, timeout=timeout)
+        if ig.is_useful():
+            return FetchedPage(
+                url=url,
+                final_url=ig.final_url,
+                title=ig.title,
+                content=ig.content,
+                error=ig.error,
+                extra=ig.meta.to_extra() if ig.meta else {},
+            )
+        # Instagram path got nothing usable (login wall, layout change, etc.) -
+        # fall through to the generic fetcher rather than erroring out.
+
     try:
         async with httpx.AsyncClient(
             follow_redirects=True,
