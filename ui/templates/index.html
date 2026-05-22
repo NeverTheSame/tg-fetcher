@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>tg-fetcher UI</title>
+<style>
+  :root {
+    --bg: #0e1116; --panel: #161b22; --panel2: #1c2230; --border: #2a313c;
+    --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --good: #3fb950;
+    --warn: #d29922; --bad: #f85149; --chip: #21262d;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--text); }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  header { display: flex; align-items: center; gap: 16px; padding: 10px 16px;
+           border-bottom: 1px solid var(--border); background: var(--panel);
+           position: sticky; top: 0; z-index: 10; }
+  header h1 { margin: 0; font-size: 15px; font-weight: 600; }
+  header h1 a { color: var(--text); }
+  .stats { display: flex; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+  .chip { background: var(--chip); padding: 3px 8px; border-radius: 12px; font-size: 12px; color: var(--muted); }
+  .chip strong { color: var(--text); margin-left: 4px; }
+  .chip.clickable { cursor: pointer; user-select: none; }
+  .chip.clickable:hover { background: #303a4d; color: var(--text); }
+  .chip.active { background: var(--accent); color: #0c0d10; }
+  .chip.active strong { color: #0c0d10; }
+
+  main { padding: 16px; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: center; }
+  .toolbar input, .toolbar select {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 10px; font-size: 13px; min-width: 160px;
+  }
+  .toolbar input[type=search] { flex: 1; min-width: 240px; }
+  .toolbar .btn { background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+                  padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+  .toolbar .btn:hover { border-color: var(--accent); }
+
+  .tag-bar { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+  .tag-bar .chip { font-size: 11px; }
+
+  table { width: 100%; border-collapse: separate; border-spacing: 0; background: var(--panel); table-layout: fixed; }
+  .table-wrap { border: 1px solid var(--border); border-radius: 8px; overflow: auto;
+                max-height: calc(100vh - 200px); background: var(--panel); }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top;
+           overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  th { background: var(--panel2); font-weight: 600; font-size: 12px; text-transform: uppercase; color: var(--muted);
+       position: sticky; top: 0; z-index: 5; box-shadow: inset 0 -1px 0 var(--border);
+       user-select: none; }
+  th.sortable { cursor: pointer; position: relative; padding-right: 22px; }
+  th.sortable:hover { color: var(--text); }
+  th .sort-ind { position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+                 font-size: 10px; opacity: .4; }
+  th.sort-asc .sort-ind, th.sort-desc .sort-ind { opacity: 1; color: var(--accent); }
+  tr:hover td { background: var(--panel2); }
+  tr.clickable { cursor: pointer; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+  td.title-cell strong { color: var(--text); }
+  td.title-cell .domain { color: var(--muted); font-size: 11px; display: block; margin-top: 2px; }
+
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600;
+           background: var(--chip); color: var(--muted); margin-right: 4px; }
+  .b-github   { background: #8957e533; color: #d2a8ff; }
+  .b-youtube  { background: #f8514933; color: #ff9bd1; }
+  .b-instagram{ background: #db61a233; color: #ff9bd1; }
+  .b-twitter, .b-x { background: #1f6feb33; color: #79c0ff; }
+  .b-reddit   { background: #d2992233; color: #f0d785; }
+  .b-arxiv    { background: #3fb95033; color: #7ee787; }
+  .b-web      { background: #21262d; color: var(--muted); }
+
+  .muted { color: var(--muted); }
+  .empty { text-align: center; padding: 40px; color: var(--muted); }
+
+  /* Detail drawer */
+  .drawer { position: fixed; top: 0; right: 0; height: 100vh; width: min(720px, 95vw);
+            background: var(--panel); border-left: 1px solid var(--border);
+            transform: translateX(100%); transition: transform .15s ease; overflow: auto;
+            z-index: 50; box-shadow: -8px 0 32px rgba(0,0,0,.4); }
+  .drawer.open { transform: translateX(0); }
+  .drawer > header { position: sticky; top: 0; background: var(--panel2); padding: 12px 16px;
+                     display: block; }
+  .drawer .body { padding: 12px 16px; }
+  .drawer h2 { margin: 0 0 4px; font-size: 16px; color: var(--text); }
+  .drawer .meta { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+  .drawer .desc { margin: 12px 0; line-height: 1.55; }
+  .drawer .kv { display: grid; grid-template-columns: 130px 1fr; gap: 6px 12px; margin-bottom: 16px; }
+  .drawer .kv dt { color: var(--muted); }
+  .drawer .kv dd { margin: 0; word-break: break-word; }
+  .drawer pre { white-space: pre-wrap; background: var(--bg); padding: 12px; border: 1px solid var(--border);
+                border-radius: 6px; max-height: 360px; overflow: auto; font-size: 12px; }
+  .drawer .close { float: right; background: transparent; color: var(--muted); border: 0;
+                   cursor: pointer; font-size: 22px; line-height: 1; }
+  .drawer .close:hover { color: var(--text); }
+  .drawer h3 { font-size: 13px; text-transform: uppercase; color: var(--muted);
+               letter-spacing: .04em; margin: 18px 0 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1><a href="/">tg-fetcher</a></h1>
+  <div class="stats" id="stats"></div>
+</header>
+
+<main>
+  <div class="toolbar">
+    <input type="search" id="q" placeholder="Search title / description / author / domain / tag / url…" />
+    <select id="source"><option value="">All sources</option></select>
+    <select id="language"><option value="">All languages</option></select>
+    <select id="tag"><option value="">All tags</option></select>
+    <button id="reset" class="btn" type="button">Reset</button>
+    <span id="count" class="chip"></span>
+  </div>
+
+  <div class="tag-bar" id="tag-bar"></div>
+
+  <div class="table-wrap">
+    <table id="tbl">
+      <colgroup>
+        <col style="width: 5%">
+        <col style="width: 38%">
+        <col style="width: 9%">
+        <col style="width: 14%">
+        <col style="width: 18%">
+        <col style="width: 6%">
+        <col style="width: 10%">
+      </colgroup>
+      <thead><tr>
+        <th class="sortable num" data-sort="id">ID<span class="sort-ind">▾</span></th>
+        <th class="sortable" data-sort="title">Title<span class="sort-ind">▾</span></th>
+        <th class="sortable" data-sort="source">Source<span class="sort-ind">▾</span></th>
+        <th class="sortable" data-sort="author">Author<span class="sort-ind">▾</span></th>
+        <th>Tags</th>
+        <th class="sortable" data-sort="language">Lang<span class="sort-ind">▾</span></th>
+        <th class="sortable sort-desc" data-sort="created_at">Saved<span class="sort-ind">▾</span></th>
+      </tr></thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+</main>
+
+<aside class="drawer" id="drawer" aria-hidden="true">
+  <header>
+    <button class="close" onclick="closeDrawer()" aria-label="Close">×</button>
+    <h2 id="d-title"></h2>
+    <div class="meta" id="d-meta"></div>
+  </header>
+  <div class="body" id="d-body"></div>
+</aside>
+
+<script>
+const $ = (s) => document.querySelector(s);
+
+const esc = (s) => String(s == null ? "" : s)
+  .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+  .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+
+const fmt = (v) => v == null || v === "" ? '<span class="muted">—</span>' : esc(v);
+
+const fmtDateTime = (v) => {
+  if (!v) return "";
+  const d = new Date(v);
+  if (isNaN(d)) return String(v).slice(0, 16).replace("T", " ");
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+
+const fmtRel = (v) => {
+  if (!v) return "";
+  const d = new Date(v);
+  if (isNaN(d)) return "";
+  const diff = (Date.now() - d.getTime()) / 1000;
+  if (diff < 60) return "just now";
+  if (diff < 3600) return Math.floor(diff/60) + "m ago";
+  if (diff < 86400) return Math.floor(diff/3600) + "h ago";
+  if (diff < 86400*30) return Math.floor(diff/86400) + "d ago";
+  return fmtDateTime(v).slice(0,10);
+};
+
+const state = {
+  rows: [],
+  sort: { key: "created_at", dir: "desc" },
+  filters: { q: "", source: "", language: "", tag: "" },
+};
+
+async function loadStats() {
+  const r = await fetch("/api/stats");
+  if (!r.ok) return;
+  const s = await r.json();
+  $("#stats").innerHTML = `
+    <span class="chip">Total <strong>${s.total}</strong></span>
+    <span class="chip">Last 7d <strong>${s.recent_7d}</strong></span>
+    <span class="chip">Sources <strong>${s.by_source.length}</strong></span>
+  `;
+  const srcSel = $("#source");
+  srcSel.innerHTML = '<option value="">All sources</option>' +
+    s.by_source.map(x => `<option value="${esc(x.source)}">${esc(x.source)} (${x.n})</option>`).join("");
+  const langSel = $("#language");
+  langSel.innerHTML = '<option value="">All languages</option>' +
+    s.by_language.map(x => `<option value="${esc(x.language)}">${esc(x.language)} (${x.n})</option>`).join("");
+  const tagSel = $("#tag");
+  tagSel.innerHTML = '<option value="">All tags</option>' +
+    s.top_tags.map(x => `<option value="${esc(x.tag)}">${esc(x.tag)} (${x.n})</option>`).join("");
+  $("#tag-bar").innerHTML = s.top_tags.slice(0, 18).map(x =>
+    `<span class="chip clickable" data-tag="${esc(x.tag)}">${esc(x.tag)}<strong>${x.n}</strong></span>`
+  ).join("");
+  document.querySelectorAll("#tag-bar .chip").forEach(c => {
+    c.addEventListener("click", () => {
+      const t = c.getAttribute("data-tag");
+      state.filters.tag = (state.filters.tag === t) ? "" : t;
+      $("#tag").value = state.filters.tag;
+      syncActiveTagChips();
+      load();
+    });
+  });
+  syncActiveTagChips();
+}
+
+function syncActiveTagChips() {
+  document.querySelectorAll("#tag-bar .chip").forEach(c => {
+    c.classList.toggle("active", c.getAttribute("data-tag") === state.filters.tag);
+  });
+}
+
+async function load() {
+  const p = new URLSearchParams();
+  if (state.filters.q) p.set("q", state.filters.q);
+  if (state.filters.source) p.set("source", state.filters.source);
+  if (state.filters.language) p.set("language", state.filters.language);
+  if (state.filters.tag) p.set("tag", state.filters.tag);
+  const r = await fetch("/api/links?" + p.toString());
+  state.rows = r.ok ? await r.json() : [];
+  render();
+}
+
+function sortRows(rows) {
+  const { key, dir } = state.sort;
+  const mul = dir === "asc" ? 1 : -1;
+  return rows.slice().sort((a, b) => {
+    let va = a[key], vb = b[key];
+    if (va == null) return 1;
+    if (vb == null) return -1;
+    if (typeof va === "number" && typeof vb === "number") return (va - vb) * mul;
+    return String(va).localeCompare(String(vb)) * mul;
+  });
+}
+
+function badgeClass(source) {
+  const s = (source || "web").toLowerCase();
+  if (["github","youtube","instagram","twitter","x","reddit","arxiv","web"].includes(s)) return "b-" + s;
+  return "b-web";
+}
+
+function render() {
+  const tbody = $("#tbody");
+  const rows = sortRows(state.rows);
+  $("#count").innerHTML = `Showing <strong>${rows.length}</strong>`;
+  if (!rows.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="empty">No links match the current filters.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = rows.map(r => {
+    const src = r.source || "web";
+    const tags = (r.tags || []).slice(0, 4)
+      .map(t => `<span class="badge">${esc(t)}</span>`).join("");
+    const more = (r.tags || []).length > 4
+      ? `<span class="muted">+${(r.tags || []).length - 4}</span>` : "";
+    return `<tr class="clickable" data-id="${r.id}">
+      <td class="num">#${r.id}</td>
+      <td class="title-cell">
+        <strong>${fmt(r.title || r.url)}</strong>
+        <span class="domain">${esc(r.domain || "")}</span>
+      </td>
+      <td><span class="badge ${badgeClass(src)}">${esc(src)}</span></td>
+      <td>${fmt(r.author)}</td>
+      <td>${tags}${more}</td>
+      <td>${fmt(r.language)}</td>
+      <td title="${esc(fmtDateTime(r.created_at))}">${esc(fmtRel(r.created_at))}</td>
+    </tr>`;
+  }).join("");
+  tbody.querySelectorAll("tr.clickable").forEach(tr => {
+    tr.addEventListener("click", () => openDrawer(tr.getAttribute("data-id")));
+  });
+  // update sort indicators
+  document.querySelectorAll("th.sortable").forEach(th => {
+    th.classList.remove("sort-asc", "sort-desc");
+    if (th.getAttribute("data-sort") === state.sort.key) {
+      th.classList.add(state.sort.dir === "asc" ? "sort-asc" : "sort-desc");
+    }
+  });
+}
+
+async function openDrawer(id) {
+  const r = await fetch(`/api/links/${id}`);
+  if (!r.ok) return;
+  const row = await r.json();
+  $("#d-title").innerHTML = `<a href="${esc(row.url)}" target="_blank" rel="noopener">${fmt(row.title || row.url)}</a>`;
+  const src = row.source || "web";
+  $("#d-meta").innerHTML = `
+    <span class="badge ${badgeClass(src)}">${esc(src)}</span>
+    ${esc(row.domain || "")}
+    ${row.created_at ? "· saved " + esc(fmtDateTime(row.created_at)) : ""}
+  `;
+  const tags = (row.tags || []).map(t => `<span class="badge">${esc(t)}</span>`).join(" ");
+  const extra = row.extra && Object.keys(row.extra).length
+    ? `<h3>Extra</h3><pre>${esc(JSON.stringify(row.extra, null, 2))}</pre>` : "";
+  const content = row.content
+    ? `<h3>Captured content</h3><pre>${esc(row.content)}</pre>` : "";
+  $("#d-body").innerHTML = `
+    ${row.description ? `<p class="desc">${esc(row.description)}</p>` : ""}
+    ${tags ? `<div>${tags}</div>` : ""}
+    <dl class="kv">
+      <dt>ID</dt><dd>#${row.id}</dd>
+      <dt>URL</dt><dd><a href="${esc(row.url)}" target="_blank" rel="noopener">${esc(row.url)}</a></dd>
+      ${row.final_url && row.final_url !== row.url
+        ? `<dt>Final URL</dt><dd><a href="${esc(row.final_url)}" target="_blank" rel="noopener">${esc(row.final_url)}</a></dd>` : ""}
+      <dt>Author</dt><dd>${fmt(row.author)}</dd>
+      <dt>Language</dt><dd>${fmt(row.language)}</dd>
+      <dt>Captured</dt><dd>${esc(fmtDateTime(row.captured_at) || "")}</dd>
+      <dt>Created</dt><dd>${esc(fmtDateTime(row.created_at) || "")}</dd>
+    </dl>
+    ${extra}
+    ${content}
+  `;
+  $("#drawer").classList.add("open");
+  $("#drawer").setAttribute("aria-hidden", "false");
+}
+
+function closeDrawer() {
+  $("#drawer").classList.remove("open");
+  $("#drawer").setAttribute("aria-hidden", "true");
+}
+
+// Event wiring
+let qTimer;
+$("#q").addEventListener("input", (e) => {
+  clearTimeout(qTimer);
+  qTimer = setTimeout(() => {
+    state.filters.q = e.target.value.trim();
+    load();
+  }, 200);
+});
+["source", "language", "tag"].forEach(k => {
+  $("#" + k).addEventListener("change", (e) => {
+    state.filters[k] = e.target.value;
+    if (k === "tag") syncActiveTagChips();
+    load();
+  });
+});
+$("#reset").addEventListener("click", () => {
+  state.filters = { q: "", source: "", language: "", tag: "" };
+  $("#q").value = ""; $("#source").value = ""; $("#language").value = ""; $("#tag").value = "";
+  syncActiveTagChips();
+  load();
+});
+document.querySelectorAll("th.sortable").forEach(th => {
+  th.addEventListener("click", () => {
+    const key = th.getAttribute("data-sort");
+    if (state.sort.key === key) {
+      state.sort.dir = state.sort.dir === "asc" ? "desc" : "asc";
+    } else {
+      state.sort.key = key;
+      state.sort.dir = key === "created_at" || key === "id" ? "desc" : "asc";
+    }
+    render();
+  });
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+
+loadStats();
+load();
+</script>
+</body>
+</html>

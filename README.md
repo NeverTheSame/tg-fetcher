@@ -71,8 +71,44 @@ flyctl logs
 | `ALLOWED_TG_USER_ID` | `@userinfobot` in Telegram (your numeric user id) |
 | `DATABASE_URL` | Neon pooled connection string from https://console.neon.tech/ |
 | `OPENROUTER_API_KEY` | https://openrouter.ai/keys |
-| `OPENROUTER_MODEL` | optional, default `openai/gpt-4o-mini` |
+| `OPENROUTER_MODEL` | optional, default `openai/gpt-4o-mini` (used for non-IG links) |
+| `IG_MODEL` | optional, default `google/gemini-2.5-flash`. Multimodal model on OpenRouter; must accept text + image + audio input in one chat-completions call. |
+| `SUMMARY_MODEL` | optional, default `google/gemini-2.0-flash-exp:free`. Cheap text model used to rewrite the raw IG extraction into a clean user-facing description. Falls back to `IG_MODEL` on failure. |
+| `IG_SESSIONID` | optional but recommended: open instagram.com in a browser logged into a (throwaway) account, copy the `sessionid` cookie value |
+| `IG_USERNAME` | optional, the handle that owns the sessionid |
 | `WEB_UI_USER` | username for HTTP basic auth on the web UI |
 | `WEB_UI_PASSWORD` | password for HTTP basic auth on the web UI |
 
 Never commit any of these. Use `flyctl secrets set` (production) and `.env` (local, gitignored).
+
+## Instagram posts & reels
+
+Instagram URLs (`/p/...`, `/reel/...`, `/tv/...`) go through a richer pipeline:
+
+1. `instaloader` fetches metadata (caption, owner, like/comment counts) using your
+   `IG_SESSIONID` cookie for auth.
+2. For videos, the `.mp4` is downloaded from Instagram's CDN.
+3. `ffmpeg` samples ~6 keyframes (so the LLM can read on-screen code/URLs) and
+   extracts mono 16 kHz mp3 audio.
+4. A single multimodal call to `IG_MODEL` (Gemini 2.5 Flash by default) is made
+   via OpenRouter's `/chat/completions` API. The request bundles the caption,
+   the audio (as a base64 `input_audio` content part), and the keyframes (as
+   base64 `image_url` parts). The model transcribes the audio, reads any
+   on-screen text, and returns rich JSON in one shot — no separate Whisper key
+   is needed because OpenRouter routes audio input through the multimodal model.
+5. The JSON populates `title`, `tags`, plus a tight set of `extra` fields:
+   `summary_long`, `key_takeaways`, `urls_mentioned`, `ig_transcript`,
+   `ig_owner`, `ig_likes`, `ig_comments`, `ig_taken_at`, `ig_video_duration_s`,
+   `ig_shortcode`. Everything else from the model is dropped.
+6. A second LLM call (`SUMMARY_MODEL`, a cheap/free model on OpenRouter) takes
+   that raw extraction and rewrites it into a scannable user-facing
+   `description` — hook line, bulleted key points, and a `Links:` section. This
+   description is what shows up in `/show`, the web UI, and search results;
+   think of saved entries as a personal, durable replacement for Telegram's
+   "Saved Messages".
+7. Image / carousel posts skip the audio step and go straight to the multimodal
+   call with the downloaded stills.
+
+If `IG_SESSIONID` is missing, anonymous fetch is attempted (often blocked by IG).
+If `ffmpeg` is missing on the host, keyframes and audio are skipped and only the
+caption is used.

@@ -35,6 +35,10 @@ CREATE TABLE IF NOT EXISTS links (
 
 CREATE INDEX IF NOT EXISTS idx_links_created_at_desc ON links (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_links_source ON links (source);
+
+ALTER TABLE links ADD COLUMN IF NOT EXISTS hidden boolean NOT NULL DEFAULT false;
+ALTER TABLE links ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+CREATE INDEX IF NOT EXISTS idx_links_hidden ON links (hidden);
 """
 
 
@@ -54,6 +58,8 @@ class LinkRow:
     extra: dict[str, Any] = field(default_factory=dict)
     captured_at: datetime | None = None
     created_at: datetime | None = None
+    hidden: bool = False
+    updated_at: datetime | None = None
 
     @classmethod
     def from_record(cls, rec: asyncpg.Record) -> "LinkRow":
@@ -80,6 +86,8 @@ class LinkRow:
             extra=extra,
             captured_at=rec["captured_at"],
             created_at=rec["created_at"],
+            hidden=bool(rec["hidden"]) if "hidden" in rec.keys() else False,
+            updated_at=rec["updated_at"] if "updated_at" in rec.keys() else None,
         )
 
 
@@ -173,37 +181,45 @@ class Database:
             )
         return LinkRow.from_record(rec)
 
-    async def list_recent(self, limit: int = 10, offset: int = 0) -> list[LinkRow]:
+    async def list_recent(
+        self, limit: int = 10, offset: int = 0, include_hidden: bool = False
+    ) -> list[LinkRow]:
+        where = "" if include_hidden else "WHERE hidden = false"
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT * FROM links ORDER BY created_at DESC LIMIT $1 OFFSET $2",
+                f"SELECT * FROM links {where} ORDER BY created_at DESC LIMIT $1 OFFSET $2",
                 limit,
                 offset,
             )
         return [LinkRow.from_record(r) for r in rows]
 
-    async def count(self) -> int:
+    async def count(self, include_hidden: bool = False) -> int:
+        where = "" if include_hidden else "WHERE hidden = false"
         async with self.pool.acquire() as conn:
-            return await conn.fetchval("SELECT count(*) FROM links")
+            return await conn.fetchval(f"SELECT count(*) FROM links {where}")
 
     async def get(self, link_id: int) -> LinkRow | None:
         async with self.pool.acquire() as conn:
             rec = await conn.fetchrow("SELECT * FROM links WHERE id = $1", link_id)
         return LinkRow.from_record(rec) if rec else None
 
-    async def search(self, query: str, limit: int = 20) -> list[LinkRow]:
+    async def search(
+        self, query: str, limit: int = 20, include_hidden: bool = False
+    ) -> list[LinkRow]:
         like = f"%{query.lower()}%"
+        hidden_clause = "" if include_hidden else "AND hidden = false"
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
-                """
+                f"""
                 SELECT * FROM links
-                WHERE lower(coalesce(title,'')) LIKE $1
+                WHERE (lower(coalesce(title,'')) LIKE $1
                    OR lower(coalesce(description,'')) LIKE $1
                    OR lower(coalesce(author,'')) LIKE $1
                    OR lower(coalesce(domain,'')) LIKE $1
                    OR EXISTS (
                        SELECT 1 FROM unnest(tags) AS t WHERE lower(t) LIKE $1
-                   )
+                   ))
+                   {hidden_clause}
                 ORDER BY created_at DESC
                 LIMIT $2
                 """,
@@ -215,4 +231,53 @@ class Database:
     async def delete(self, link_id: int) -> bool:
         async with self.pool.acquire() as conn:
             res = await conn.execute("DELETE FROM links WHERE id = $1", link_id)
+        return res.endswith(" 1")
+
+    async def set_hidden(self, link_id: int, hidden: bool) -> bool:
+        async with self.pool.acquire() as conn:
+            res = await conn.execute(
+                "UPDATE links SET hidden = $1, updated_at = now() WHERE id = $2",
+                hidden,
+                link_id,
+            )
+        return res.endswith(" 1")
+
+    async def update_fields(
+        self,
+        link_id: int,
+        *,
+        title: str | None,
+        description: str | None,
+        tags: list[str],
+        url: str | None = None,
+    ) -> bool:
+        """Edit user-facing metadata. url is optional — only updated if given."""
+        async with self.pool.acquire() as conn:
+            if url is not None:
+                res = await conn.execute(
+                    """
+                    UPDATE links
+                    SET title = $1, description = $2, tags = $3, url = $4,
+                        updated_at = now()
+                    WHERE id = $5
+                    """,
+                    title,
+                    description,
+                    tags,
+                    url,
+                    link_id,
+                )
+            else:
+                res = await conn.execute(
+                    """
+                    UPDATE links
+                    SET title = $1, description = $2, tags = $3,
+                        updated_at = now()
+                    WHERE id = $4
+                    """,
+                    title,
+                    description,
+                    tags,
+                    link_id,
+                )
         return res.endswith(" 1")

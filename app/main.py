@@ -7,6 +7,7 @@ import logging
 import signal
 
 from aiohttp import web
+from dotenv import load_dotenv
 from telegram import Update
 
 from .bot import build_application
@@ -16,6 +17,11 @@ from .llm import LLMClient
 from .web import build_web_app
 
 log = logging.getLogger(__name__)
+
+
+# Load .env if present (local dev). In production (Fly) env vars come from the
+# platform; load_dotenv with override=False is a no-op when the var already exists.
+load_dotenv(override=False)
 
 
 def _setup_logging() -> None:

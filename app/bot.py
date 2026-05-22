@@ -33,9 +33,10 @@ from telegram.ext import (
 from .config import Config
 from .db import Database, LinkRow
 from .drafts import Draft, DraftStore
-from .link_processor import FetchedPage, extract_urls, fetch_page
+from .link_processor import extract_urls
 from .llm import Extraction, LLMClient
-from .source_detect import detect_source, normalize_url
+from .pipeline import fetch_and_extract
+from .source_detect import normalize_url
 
 log = logging.getLogger(__name__)
 
@@ -321,6 +322,7 @@ def _replace_extraction(e: Extraction, **changes) -> Extraction:
 
 
 async def _build_draft(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str) -> None:
+    cfg: Config = ctx.application.bot_data["cfg"]
     db: Database = ctx.application.bot_data["db"]
     llm: LLMClient = ctx.application.bot_data["llm"]
     drafts: DraftStore = ctx.application.bot_data["drafts"]
@@ -340,17 +342,9 @@ async def _build_draft(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str)
 
     status = await message.reply_text(f"Working on {url} ...")
 
-    page: FetchedPage = await fetch_page(url)
+    page, source, extraction = await fetch_and_extract(url, cfg, llm)
     if page.error:
         log.warning("Fetch error for %s: %s", url, page.error)
-
-    source = detect_source(page.final_url or url)
-    extraction = await llm.extract(
-        url=page.final_url or url,
-        source=source,
-        title=page.title,
-        content=page.content,
-    )
 
     draft = drafts.add(url=url, page=page, source=source, extraction=extraction)
 
@@ -456,17 +450,13 @@ async def _reparse_draft(
     update: Update, ctx: ContextTypes.DEFAULT_TYPE, draft: Draft
 ) -> None:
     query = update.callback_query
+    cfg: Config = ctx.application.bot_data["cfg"]
     llm: LLMClient = ctx.application.bot_data["llm"]
     drafts: DraftStore = ctx.application.bot_data["drafts"]
-    await query.edit_message_text("Re-running LLM extraction ...")
+    await query.edit_message_text("Re-running pipeline ...")
 
-    extraction = await llm.extract(
-        url=draft.page.final_url or draft.url,
-        source=draft.source,
-        title=draft.page.title,
-        content=draft.page.content,
-    )
-    drafts.update(draft.id, extraction=extraction)
+    page, source, extraction = await fetch_and_extract(draft.url, cfg, llm)
+    drafts.update(draft.id, page=page, source=source, extraction=extraction)
     refreshed = drafts.get(draft.id)
     await query.edit_message_text(
         _format_preview(refreshed),

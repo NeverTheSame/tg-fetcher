@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  python-check:
+    name: Python lint + import
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Syntax check (compile all modules)
+        run: python -m compileall -q app
+      - name: Import smoke test
+        env:
+          TELEGRAM_BOT_TOKEN: dummy
+          ALLOWED_TG_USER_ID: '1'
+          DATABASE_URL: postgres://u:p@localhost/db
+          OPENROUTER_API_KEY: dummy
+        run: |
+          python - <<'PY'
+          import importlib
+          for mod in ["app.config","app.db","app.llm","app.web","app.bot","app.media","app.instagram","app.pipeline","app.main"]:
+              importlib.import_module(mod)
+              print("OK", mod)
+          PY
+
+  docker-build:
+    name: Docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t tg-fetcher:ci .
